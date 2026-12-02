@@ -2,7 +2,10 @@ import validator from 'validator'
 import bcrypt from 'bcrypt'
 import userModel from '../models/user.model.js'
 import jwt from 'jsonwebtoken'
-import {v2 as cloudinary} from 'cloudinary'
+import {uploadProfileImage} from '../middleware/multer.js'
+import {cookieOptions} from '../middleware/session.js'
+import {createHmac, timingSafeEqual} from 'node:crypto'
+import {normalizeBooking, slotAliases} from '../../../shared/booking.mjs'
 import doctorModel from '../models/doctor.model.js'
 import appointmentModel from '../models/appointment.model.js'
 import razorpay from 'razorpay'
@@ -44,8 +47,9 @@ async function registerUser(req,res) {
         const newUser= new userModel(userData)
         const user=await newUser.save()
 
-        const token=jwt.sign({id:user._id},process.env.JWT_SECRET)
+        const token=jwt.sign({id:user._id,role:'user'},process.env.JWT_SECRET,{expiresIn:'1d'})
 
+        res.cookie('token',token,cookieOptions)
         return res.status(201).json({
             message:"User registered sucessfully"
         })
@@ -79,8 +83,8 @@ async function loginUser(req,res) {
 
         if(isMatch)
         {
-            const token=jwt.sign({id:user._id},process.env.JWT_SECRET);
-            res.cookie("token", token)
+            const token=jwt.sign({id:user._id,role:'user'},process.env.JWT_SECRET,{expiresIn:'1d'});
+            res.cookie("token", token, cookieOptions)
             return res.status(200).json({
                 message:"Logged in sucessfully"
             })
@@ -132,7 +136,7 @@ async function updateProfile(req,res) {
 
         if(imageFile)
         {
-            const imageUpload=await cloudinary.uploader.upload(imageFile.path,{resource_type:'image'})
+            const imageUpload=await uploadProfileImage(imageFile)
             const imageURL=imageUpload.secure_url
 
             await userModel.findByIdAndUpdate(userId,{image:imageURL})
@@ -154,9 +158,12 @@ async function updateProfile(req,res) {
 async function bookAppointment(req,res) {
     try {
         const userId = req.userId
-        const {docId,slotDate,slotTime}=req.body
+        const {docId}=req.body
+        const selected=normalizeBooking(req.body.slotDate,req.body.slotTime)
+        if (!selected) return res.status(400).json({message:"Invalid slot"})
+        const {date:slotDate,time:slotTime}=selected
 
-        const docData=await doctorModel.findById(docId).select('-password')
+        const docData=await doctorModel.findById(docId).select('name image speciality degree experience fees address available')
 
         if (!docData) {
             return res.status(404).json({
@@ -166,41 +173,21 @@ async function bookAppointment(req,res) {
 
         if(!docData.available)
         {
-            return res.status(200).json({
+            return res.status(409).json({
                 message:"Doctor not available"
             })
         }
 
-        let slots_booked=docData.slots_booked
-
-        // checking for slot avaliblity
-
-        if(slots_booked[slotDate])
-        {
-            if(slots_booked[slotDate].includes(slotTime))
-            {
-                return res.status(400).json({
-                    message:"Slot is not available"
-                })
-            }
-            else{
-                slots_booked[slotDate].push(slotTime)
-                
-            }
-        }
-        else
-        {
-            slots_booked[slotDate]=[]
-            slots_booked[slotDate].push(slotTime)
-        }
-        const userData=await userModel.findById(userId).select('-password')
+        const userData=await userModel.findById(userId).select('name email phone')
         if (!userData) {
             return res.status(404).json({
                 message: "User not found"
             });
         }
 
-        delete docData.slots_booked
+        const slotPath='slots_booked.'+slotDate
+        const aliases=slotAliases(slotDate,slotTime)
+        const free=Object.fromEntries(aliases.dates.map(date=>['slots_booked.'+date,{$nin:aliases.times}]))
 
         const appointmentData={
             userId,
@@ -213,10 +200,14 @@ async function bookAppointment(req,res) {
         }
 
         const newAppointment=new appointmentModel(appointmentData)
-        await  newAppointment.save()
-
-        //save new slot data in docData
-        await doctorModel.findByIdAndUpdate(docId,{slots_booked})
+        const reservation=await doctorModel.updateOne({_id:docId,available:true,...free},{$addToSet:{[slotPath]:slotTime}})
+        if (!reservation.modifiedCount) return res.status(409).json({message:"Slot is not available"})
+        try {
+            await newAppointment.save()
+        } catch (error) {
+            await doctorModel.updateOne({_id:docId},{$pull:{[slotPath]:slotTime}})
+            throw error
+        }
 
         return res.status(201).json({
             message:"Appointment Booked"
@@ -256,23 +247,20 @@ async function cancelAppointment(req,res) {
         const {appointmentId}=req.body
 
         const appointmentData=await appointmentModel.findById(appointmentId)
-        if(appointmentData.userId!=userId)
+        if(!appointmentData || appointmentData.userId!=userId)
         {
             return res.status(401).json({
                 message:"Unothorized access"
             })
         }        
-        await appointmentModel.findByIdAndUpdate(appointmentId,{cancelled:true})
+        const updated=await appointmentModel.updateOne({_id:appointmentId,cancelled:false,isCompleted:false},{cancelled:true})
+        if (!updated.modifiedCount) return res.status(409).json({message:"Appointment already closed"})
 
         //relasing doc slot
 
         const{docId,slotDate,slotTime}=appointmentData
 
-        const docData=await doctorModel.findById(docId)
-
-        let slots_booked=docData.slots_booked
-        slots_booked[slotDate]=slots_booked[slotDate].filter(e=> e!==slotTime)
-        await doctorModel.findByIdAndUpdate(docId,{slots_booked})
+        await doctorModel.updateOne({_id:docId},{$pull:{['slots_booked.'+slotDate]:slotTime}})
         
         return res.status(200).json({
             message:"Appointment Cancelled"
@@ -290,7 +278,7 @@ async function cancelAppointment(req,res) {
 
 // api to make payment using razorpay
 
-const razorpayInstance=new razorpay({
+const razorpayInstance=process.env.RAZORPAY_KEY_ID && process.env.RAZORPAY_KEY_SECRET && new razorpay({
     key_id:process.env.RAZORPAY_KEY_ID,
     key_secret:process.env.RAZORPAY_KEY_SECRET
 })
@@ -298,27 +286,35 @@ const razorpayInstance=new razorpay({
 async function paymentRazorpay(req,res) {
     try {
         const {appointmentId}=req.body
-        const appointmentData=await appointmentModel.findById(appointmentId)
-
-        if(!appointmentData || appointmentData.cancelled)
-        {
-            return res.status(401).json({
-                message:"Appointment not found or appointment cancelled"
-            })
-        }
+        const appointmentData=await appointmentModel.findOne({_id:appointmentId,userId:req.userId})
+        if (!appointmentData) return res.status(404).json({message:"Appointment not found"})
+        if (appointmentData.payment) return res.json({paid:true})
+        if (appointmentData.cancelled || !appointmentData.amount) return res.status(409).json({message:"No payment due"})
+        if (!razorpayInstance) return res.status(503).json({message:"Online payments are unavailable"})
 
         //creating options for razorpay payment
         const options={
-            amount:appointmentData.amount*100,
-            currency:process.env.CURRENCY,
+            amount:Math.round(appointmentData.amount*100),
+            currency:process.env.CURRENCY || 'INR',
             receipt:appointmentId
         }
 
         //creation of an order
-        const order=await razorpayInstance.orders.create(options)
+        let order
+        if (appointmentData.paymentOrderId) {
+            order=await razorpayInstance.orders.fetch(appointmentData.paymentOrderId)
+        } else {
+            order=await razorpayInstance.orders.create(options)
+            const saved=await appointmentModel.updateOne({_id:appointmentId,paymentOrderId:null,payment:false,cancelled:false},{paymentOrderId:order.id})
+            if (!saved.modifiedCount) return res.status(409).json({message:"Refresh your appointments"})
+        }
+        if (order.status==='paid') {
+            await appointmentModel.findByIdAndUpdate(appointmentId,{payment:true})
+            return res.json({paid:true})
+        }
 
         return res.status(201).json({
-            order
+            order,key:process.env.RAZORPAY_KEY_ID
         })
     } catch (error) {
         console.log(error);
@@ -331,12 +327,16 @@ async function paymentRazorpay(req,res) {
 
 async function verifyRazorpay(req,res) {
     try {
-        const {razorpay_order_id}=req.body
-        const orderInfo=await razorpayInstance.orders.fetch(razorpay_order_id)
-        console.log(orderInfo)
+        const {razorpay_order_id,razorpay_payment_id,razorpay_signature}=req.body
+        const appointment=await appointmentModel.findOne({userId:req.userId,paymentOrderId:String(razorpay_order_id)})
+        if (!appointment || !/^[a-f\d]{64}$/i.test(razorpay_signature)) return res.status(400).json({message:"Invalid payment"})
+        const expected=createHmac('sha256',process.env.RAZORPAY_KEY_SECRET)
+            .update(appointment.paymentOrderId+'|'+razorpay_payment_id).digest()
+        if (!timingSafeEqual(expected,Buffer.from(razorpay_signature,'hex'))) return res.status(400).json({message:"Invalid payment"})
+        const orderInfo=await razorpayInstance.orders.fetch(appointment.paymentOrderId)
         if(orderInfo.status==='paid')
         {
-            await appointmentModel.findByIdAndUpdate(orderInfo.receipt,{payment:true})
+            await appointmentModel.findByIdAndUpdate(appointment._id,{payment:true})
             return res.status(201).json({
                 message:"Payment Sucessful"
             })

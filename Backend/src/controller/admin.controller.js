@@ -1,6 +1,7 @@
 import validator from "validator"
 import bcrypt from 'bcrypt'
-import {v2 as cloudinary} from "cloudinary"
+import {uploadProfileImage} from '../middleware/multer.js'
+import {cookieOptions} from '../middleware/session.js'
 import doctorModel from "../models/doctor.model.js";
 import jwt from 'jsonwebtoken';
 import appointmentModel from "../models/appointment.model.js";
@@ -48,10 +49,7 @@ async function addDoctor(req,res) {
         //upload image to cloudinary
         
 
-        const imageUpload = await cloudinary.uploader.upload(
-            imageFile.path,
-            { resource_type: "image" }
-        );
+        const imageUpload = await uploadProfileImage(imageFile);
 
     
 
@@ -89,15 +87,15 @@ async function loginAdmin(req, res) {
     try {
         const { email, password } = req.body;
 
-        if (email === process.env.ADMIN_EMAIL &&password === process.env.ADMIN_PASSWORD) {
+        if (email && password && email === process.env.ADMIN_EMAIL &&password === process.env.ADMIN_PASSWORD) {
             const token = jwt.sign(
-                { email },
+                { email, role:'admin' },
                 process.env.JWT_SECRET,
                 { expiresIn: "1d" }
             );
 
             // Save token in cookie
-            res.cookie("token", token);
+            res.cookie("token", token, cookieOptions);
 
             return res.status(200).json({
                 message: "Login Successfully"
@@ -164,17 +162,14 @@ async function appointmentCancel(req,res) {
         //         message:"Unothorized access"
         //     })
         // }        
-        await appointmentModel.findByIdAndUpdate(appointmentId,{cancelled:true})
+        const updated=await appointmentModel.updateOne({_id:appointmentId,cancelled:false,isCompleted:false},{cancelled:true})
+        if (!updated.modifiedCount) return res.status(409).json({message:"Appointment already closed"})
 
         //relasing doc slot
 
         const{docId,slotDate,slotTime}=appointmentData
 
-        const docData=await doctorModel.findById(docId)
-
-        let slots_booked=docData.slots_booked
-        slots_booked[slotDate]=slots_booked[slotDate].filter(e=> e!==slotTime)
-        await doctorModel.findByIdAndUpdate(docId,{slots_booked})
+        await doctorModel.updateOne({_id:docId},{$pull:{['slots_booked.'+slotDate]:slotTime}})
         
         return res.status(200).json({
             message:"Appointment Cancelled"

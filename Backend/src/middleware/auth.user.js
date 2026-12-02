@@ -14,6 +14,7 @@ async function authUser(req, res, next) {
             token,
             process.env.JWT_SECRET
         );
+        if (decoded.role !== 'user' || !decoded.id) return res.status(403).json({message:'Invalid account role'})
         req.userId=decoded.id
 
         next();

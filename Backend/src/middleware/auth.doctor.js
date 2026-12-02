@@ -14,6 +14,7 @@ async function authDoctor(req, res, next) {
             token,
             process.env.JWT_SECRET
         );
+        if (decoded.role !== 'doctor' || !decoded.id) return res.status(403).json({message:'Invalid account role'})
         req.docId=decoded.id
 
         next();

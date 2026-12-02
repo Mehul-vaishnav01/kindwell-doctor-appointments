@@ -1,5 +1,6 @@
 import doctorModel from "../models/doctor.model.js";
 import bcrypt from 'bcrypt'
+import {cookieOptions} from '../middleware/session.js'
 import jwt from 'jsonwebtoken';
 import appointmentModel from "../models/appointment.model.js";
 
@@ -8,7 +9,7 @@ async function changeAvalablity(req,res) {
         const {docId}=req.body
 
         const docData=await doctorModel.findById(docId)
-        await doctorModel.findByIdAndUpdate(docId,{avalible:!docData.avalible})
+        await doctorModel.findByIdAndUpdate(docId,{available:!docData.available})
 
         res.status(201).json({
             message:"Avaliblity Changed"
@@ -55,7 +56,8 @@ async function loginDoctor(req,res) {
         const isMatch=await bcrypt.compare(password,doctor.password);
         if(isMatch)
         {
-            const token=jwt.sign({id:doctor._id},process.env.JWT_SECRET)
+            const token=jwt.sign({id:doctor._id,role:'doctor'},process.env.JWT_SECRET,{expiresIn:'1d'})
+            res.cookie('token',token,cookieOptions)
             return res.status(200).json({
                 message:"Login sucessfully"
             })
@@ -79,7 +81,7 @@ async function loginDoctor(req,res) {
 async function appointmentsDoctor(req,res) {
     try {
         
-        const {docId}=req.body
+        const docId=req.docId
         const appointments=await appointmentModel.find({docId})
 
         return res.status(200).json({
@@ -99,13 +101,15 @@ async function appointmentsDoctor(req,res) {
 
 async function appointmentCompleted(req,res) {
     try {
-        const {docId,appointmentId}=req.body
+        const docId=req.docId
+        const {appointmentId}=req.body
 
         const appointmentData=await appointmentModel.findById(appointmentId)
 
         if(appointmentData &&appointmentData.docId===docId)
         {
-            await appointmentModel.findByIdAndUpdate(appointmentId,{isCompleted:true})
+            const updated=await appointmentModel.updateOne({_id:appointmentId,docId,cancelled:false,isCompleted:false},{isCompleted:true})
+            if (!updated.modifiedCount) return res.status(409).json({message:"Appointment already closed"})
             return res.status(201).json({
                 message:"Appointmented Completed"
             })
@@ -130,13 +134,17 @@ async function appointmentCompleted(req,res) {
 //Api to mark appointment cancel
 async function appointmentCancel(req,res) {
     try {
-        const {docId,appointmentId}=req.body
+        const docId=req.docId
+        const {appointmentId}=req.body
 
         const appointmentData=await appointmentModel.findById(appointmentId)
 
         if(appointmentData &&appointmentData.docId===docId)
         {
-            await appointmentModel.findByIdAndUpdate(appointmentId,{cancelled:true})
+            const updated=await appointmentModel.updateOne({_id:appointmentId,docId,cancelled:false,isCompleted:false},{cancelled:true})
+            if (!updated.modifiedCount) return res.status(409).json({message:"Appointment already closed"})
+            const {slotDate,slotTime}=appointmentData
+            await doctorModel.updateOne({_id:docId},{$pull:{['slots_booked.'+slotDate]:slotTime}})
             return res.status(201).json({
                 message:"Appointmented Cancelled"
             })
@@ -160,7 +168,7 @@ async function appointmentCancel(req,res) {
 
 async function doctorDashboard(req,res) {
     try {
-        const {docId}=req.body
+        const docId=req.docId
         const appointments=await appointmentModel.find({docId})
 
         let earnings=0;
@@ -173,7 +181,7 @@ async function doctorDashboard(req,res) {
 
         let patients=[];
         appointments.map((item)=>{
-            if(patients.includes(item.userId)){
+            if(!patients.includes(item.userId)){
                 patients.push(item.userId)
             }
         })
@@ -199,8 +207,8 @@ async function doctorDashboard(req,res) {
 //api to get doctor profile for doctor pannel
 async function doctorProfile(req,res) {
     try {
-        const {docId}=req.body;
-        const profileData=await doctorModel.find(docId).select('-password')
+        const docId=req.docId;
+        const profileData=await doctorModel.findById(docId).select('-password')
 
         return res.status(200).json({
             profileData
@@ -220,8 +228,9 @@ async function doctorProfile(req,res) {
 
 async function updateDoctorProfile(req,res) {
     try {
-        const {docId,fees,address,avalible}=req.body
-        await doctorModel.findByIdAndUpdate(docId,{fees,address,avalible})
+        const docId=req.docId
+        const {fees,address,available}=req.body
+        await doctorModel.findByIdAndUpdate(docId,{fees,address,available})
         return res.status(201).json({
             message:"profile updated"
         })

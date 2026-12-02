@@ -14,7 +14,7 @@ async function authAdmin(req, res, next) {
             token,
             process.env.JWT_SECRET
         );
-        if (decoded.email !== process.env.ADMIN_EMAIL) {
+        if (decoded.role !== 'admin' || !decoded.email || decoded.email !== process.env.ADMIN_EMAIL) {
             return res.status(401).json({
                 message: "Token is Invalid"
             });

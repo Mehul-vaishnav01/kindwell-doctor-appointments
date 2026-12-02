@@ -19,11 +19,11 @@ const appointmentSchema=new mongoose.Schema({
         requried:true
     },
     userData:{
-        type:String,
+        type:mongoose.Schema.Types.Mixed,
         requried:true
     },
     docData:{
-        type:String,
+        type:mongoose.Schema.Types.Mixed,
         requried:true
     },
     amount:{
@@ -32,12 +32,13 @@ const appointmentSchema=new mongoose.Schema({
     },
     date:{
         type:Date,
-        default:Date.now()
+        default:Date.now
     },
     cancelled:{
         type:Boolean,
         default:false
     },
+    paymentOrderId:String,
     payment:{
         type:Boolean,
         default:false
